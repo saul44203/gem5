@@ -1760,6 +1760,20 @@ NonContiguousDataRequest::buildPackets()
     assert(_packets.size() > 0);
 }
 
+void
+NonContiguousDataRequest::segments(std::vector<MemSegment> &out) const
+{
+    for (size_t i = 0; i < _fragAddrs.size(); i++) {
+        if (_byteEnable.empty()) {
+            appendSegment(out, _fragAddrs[i], _fragSizes[i], {});
+        } else {
+            auto start = _byteEnable.begin() + _fragOffsets[i];
+            appendSegment(out, _fragAddrs[i], _fragSizes[i],
+                          std::vector<bool>(start, start + _fragSizes[i]));
+        }
+    }
+}
+
 std::vector<NonContiguousDataRequest::Fragment>
 NonContiguousDataRequest::fragments(const DynInstPtr &inst,
                                     const LSQRequest *req)

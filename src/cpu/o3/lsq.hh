@@ -677,6 +677,7 @@ class NonContiguousDataRequest : public SplitDataRequest
     virtual ~NonContiguousDataRequest() {}
     virtual void initiateTranslation();
     virtual void buildPackets();
+    void segments(std::vector<MemSegment> &out) const override;
 
     /** Lowest address accessed. */
     Addr
