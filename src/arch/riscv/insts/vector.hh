@@ -529,71 +529,65 @@ class VsWholeMicroInst : public VectorMicroInst
         Addr pc, const loader::SymbolTable *symtab) const override;
 };
 
-class VlElementMacroInst : public VectorMemMacroInst
+class VlStrideMacroInst : public VectorMemMacroInst
 {
   protected:
-    const bool has_rs2;
-    VlElementMacroInst(const char* mnem, ExtMachInst _machInst,
-                  OpClass __opClass, bool _has_rs2, uint32_t _elen,
-                  uint32_t _vlen)
-        : VectorMemMacroInst(mnem, _machInst, __opClass, _elen, _vlen),
-          has_rs2(_has_rs2)
+    VlStrideMacroInst(const char *mnem, ExtMachInst _machInst,
+                      OpClass __opClass, uint32_t _elen, uint32_t _vlen)
+        : VectorMemMacroInst(mnem, _machInst, __opClass, _elen, _vlen)
     {}
 
-    std::string generateDisassembly(
-            Addr pc, const loader::SymbolTable *symtab) const override;
+    std::string
+    generateDisassembly(Addr pc,
+                        const loader::SymbolTable *symtab) const override;
 };
 
-class VlElementMicroInst : public VectorMemMicroInst
+class VlStrideMicroInst : public VectorMemMicroInst
 {
   protected:
-    uint32_t regIdx;
-    const bool has_rs2;
-    VlElementMicroInst(const char *mnem, ExtMachInst _machInst,
-                      OpClass __opClass, uint32_t _regIdx,
-                      uint32_t _microIdx, uint32_t _microVl,
-                      uint32_t _offset, bool _has_rs2, uint32_t _elen,
+    uint32_t segIdx;
+    VlStrideMicroInst(const char *mnem, ExtMachInst _machInst,
+                      OpClass __opClass, uint32_t _microVl, uint32_t _microIdx,
+                      uint32_t _segIdx, uint32_t _offset, uint32_t _elen,
                       uint32_t _vlen)
-        : VectorMemMicroInst(mnem, _machInst, __opClass, _microVl,
-                            _microIdx, _offset, _elen, _vlen)
-        , regIdx(_regIdx),
-          has_rs2(_has_rs2)
-    {}
+        : VectorMemMicroInst(mnem, _machInst, __opClass, _microVl, _microIdx,
+                             _offset, _elen, _vlen),
+          segIdx(_segIdx)
+    {
+        this->flags[IsLoad] = true;
+    }
 
     std::string generateDisassembly(
         Addr pc, const loader::SymbolTable *symtab) const override;
 };
 
-class VsElementMacroInst : public VectorMemMacroInst
+class VsStrideMacroInst : public VectorMemMacroInst
 {
   protected:
-    const bool has_rs2;
-    VsElementMacroInst(const char* mnem, ExtMachInst _machInst,
-                  OpClass __opClass, bool _has_rs2, uint32_t _elen,
-                  uint32_t _vlen)
-        : VectorMemMacroInst(mnem, _machInst, __opClass, _elen, _vlen),
-          has_rs2(_has_rs2)
+    VsStrideMacroInst(const char *mnem, ExtMachInst _machInst,
+                      OpClass __opClass, uint32_t _elen, uint32_t _vlen)
+        : VectorMemMacroInst(mnem, _machInst, __opClass, _elen, _vlen)
     {}
 
-    std::string generateDisassembly(
-            Addr pc, const loader::SymbolTable *symtab) const override;
+    std::string
+    generateDisassembly(Addr pc,
+                        const loader::SymbolTable *symtab) const override;
 };
 
-class VsElementMicroInst : public VectorMemMicroInst
+class VsStrideMicroInst : public VectorMemMicroInst
 {
   protected:
-    uint32_t regIdx;
-    const bool has_rs2;
-    VsElementMicroInst(const char *mnem, ExtMachInst _machInst,
-                      OpClass __opClass, uint32_t _regIdx,
-                      uint32_t _microIdx, uint32_t _microVl,
-                      uint32_t _offset, bool _has_rs2, uint32_t _elen,
+    uint32_t segIdx;
+    VsStrideMicroInst(const char *mnem, ExtMachInst _machInst,
+                      OpClass __opClass, uint32_t _microVl, uint32_t _microIdx,
+                      uint32_t _segIdx, uint32_t _offset, uint32_t _elen,
                       uint32_t _vlen)
-        : VectorMemMicroInst(mnem, _machInst, __opClass, _microVl,
-                            _microIdx, _offset, _elen, _vlen)
-        , regIdx(_regIdx),
-          has_rs2(_has_rs2)
-    {}
+        : VectorMemMicroInst(mnem, _machInst, __opClass, _microVl, _microIdx,
+                             _offset, _elen, _vlen),
+          segIdx(_segIdx)
+    {
+        this->flags[IsStore] = true;
+    }
 
     std::string generateDisassembly(
         Addr pc, const loader::SymbolTable *symtab) const override;
