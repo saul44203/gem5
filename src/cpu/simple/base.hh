@@ -160,11 +160,29 @@ class BaseSimpleCPU : public BaseCPU
     }
 
     virtual Fault
+    initiateMemReadNonContiguous(const std::vector<Addr> &addrs,
+                                 const std::vector<unsigned int> &sizes,
+                                 Request::Flags flags,
+                                 const std::vector<bool> &byte_enable)
+    {
+        panic("initiateMemReadNonContiguous() is not implemented\n");
+    }
+
+    virtual Fault
     writeMem(uint8_t* data, unsigned size, Addr addr, Request::Flags flags,
             uint64_t* res,
             const std::vector<bool>& byte_enable=std::vector<bool>())
     {
         panic("writeMem() is not implemented\n");
+    }
+
+    virtual Fault
+    writeMemNonContiguous(uint8_t *data, const std::vector<Addr> &addrs,
+                          const std::vector<unsigned int> &sizes,
+                          Request::Flags flags, uint64_t *res,
+                          const std::vector<bool> &byte_enable)
+    {
+        panic("writeMemNonContiguous() is not implemented\n");
     }
 
     virtual Fault

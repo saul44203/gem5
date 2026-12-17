@@ -75,18 +75,17 @@ class TimingSimpleCPU : public BaseSimpleCPU
     {
       public:
         int outstanding;
-        PacketPtr fragments[2];
+        std::vector<PacketPtr> fragments;
 
         int
         getPendingFragment()
         {
-            if (fragments[0]) {
-                return 0;
-            } else if (fragments[1]) {
-                return 1;
-            } else {
-                return -1;
+            for (size_t i = 0; i < fragments.size(); i++) {
+                if (fragments[i]) {
+                    return i;
+                }
             }
+            return -1;
         }
     };
 
@@ -137,17 +136,17 @@ class TimingSimpleCPU : public BaseSimpleCPU
     void threadSnoop(PacketPtr pkt, ThreadID sender);
     void sendData(const RequestPtr &req,
                   uint8_t *data, uint64_t *res, bool read);
-    void sendSplitData(const RequestPtr &req1, const RequestPtr &req2,
-                       const RequestPtr &req,
-                       uint8_t *data, bool read);
+    void sendSplitData(const std::vector<RequestPtr> &reqs,
+                       const std::vector<uint32_t> &offsets,
+                       const RequestPtr &req, uint8_t *data, bool read);
 
     void translationFault(const Fault &fault);
 
     PacketPtr buildPacket(const RequestPtr &req, bool read);
-    void buildSplitPacket(PacketPtr &pkt1, PacketPtr &pkt2,
-            const RequestPtr &req1, const RequestPtr &req2,
-            const RequestPtr &req,
-            uint8_t *data, bool read);
+    PacketPtr buildSplitPacket(const std::vector<RequestPtr> &reqs,
+                               const std::vector<uint32_t> &offsets,
+                               const RequestPtr &req, uint8_t *data,
+                               bool read);
 
     bool handleReadPacket(PacketPtr pkt);
     // This function always implicitly uses dcache_pkt.
@@ -289,10 +288,19 @@ class TimingSimpleCPU : public BaseSimpleCPU
             const std::vector<bool>& byte_enable =std::vector<bool>())
         override;
 
+    Fault initiateMemReadNonContiguous(
+        const std::vector<Addr> &addrs, const std::vector<unsigned int> &sizes,
+        Request::Flags flags, const std::vector<bool> &byte_enable) override;
+
     Fault writeMem(uint8_t *data, unsigned size,
                    Addr addr, Request::Flags flags, uint64_t *res,
                    const std::vector<bool>& byte_enable = std::vector<bool>())
         override;
+
+    Fault writeMemNonContiguous(uint8_t *data, const std::vector<Addr> &addrs,
+                                const std::vector<unsigned int> &sizes,
+                                Request::Flags flags, uint64_t *res,
+                                const std::vector<bool> &byte_enable) override;
 
     Fault initiateMemAMO(Addr addr, unsigned size, Request::Flags flags,
                          AtomicOpFunctorPtr amo_op) override;

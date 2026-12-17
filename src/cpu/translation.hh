@@ -42,6 +42,9 @@
 #ifndef __CPU_TRANSLATION_HH__
 #define __CPU_TRANSLATION_HH__
 
+#include <algorithm>
+#include <vector>
+
 #include "arch/generic/mmu.hh"
 #include "arch/generic/tlb.hh"
 #include "sim/faults.hh"
@@ -63,7 +66,7 @@ class WholeTranslationState
 {
   protected:
     int outstanding;
-    Fault faults[2];
+    std::vector<Fault> faults;
 
   public:
     bool delay;
@@ -71,6 +74,8 @@ class WholeTranslationState
     RequestPtr mainReq;
     RequestPtr sreqLow;
     RequestPtr sreqHigh;
+    std::vector<RequestPtr> sreqs;
+    std::vector<uint32_t> fragOffsets;
     uint8_t *data;
     uint64_t *res;
     BaseMMU::Mode mode;
@@ -81,10 +86,17 @@ class WholeTranslationState
      */
     WholeTranslationState(const RequestPtr &_req, uint8_t *_data,
                           uint64_t *_res, BaseMMU::Mode _mode)
-        : outstanding(1), delay(false), isSplit(false), mainReq(_req),
-          sreqLow(NULL), sreqHigh(NULL), data(_data), res(_res), mode(_mode)
+        : outstanding(1),
+          faults(1, NoFault),
+          delay(false),
+          isSplit(false),
+          mainReq(_req),
+          sreqLow(NULL),
+          sreqHigh(NULL),
+          data(_data),
+          res(_res),
+          mode(_mode)
     {
-        faults[0] = faults[1] = NoFault;
         assert(mode == BaseMMU::Read || mode == BaseMMU::Write);
     }
 
@@ -96,61 +108,96 @@ class WholeTranslationState
     WholeTranslationState(const RequestPtr &_req, const RequestPtr &_sreqLow,
                           const RequestPtr &_sreqHigh, uint8_t *_data,
                           uint64_t *_res, BaseMMU::Mode _mode)
-        : outstanding(2), delay(false), isSplit(true), mainReq(_req),
-          sreqLow(_sreqLow), sreqHigh(_sreqHigh), data(_data), res(_res),
+        : outstanding(2),
+          faults(2, NoFault),
+          delay(false),
+          isSplit(true),
+          mainReq(_req),
+          sreqLow(_sreqLow),
+          sreqHigh(_sreqHigh),
+          sreqs{_sreqLow, _sreqHigh},
+          fragOffsets{0, _sreqLow->getSize()},
+          data(_data),
+          res(_res),
           mode(_mode)
     {
-        faults[0] = faults[1] = NoFault;
+        assert(mode == BaseMMU::Read || mode == BaseMMU::Write);
+    }
+
+    /**
+     * Multi-fragment split translation state (used for non-contiguous
+     * accesses with arbitrary numbers of fragments).
+     */
+    WholeTranslationState(const RequestPtr &_req,
+                          std::vector<RequestPtr> &&_sreqs,
+                          std::vector<uint32_t> &&_fragOffsets, uint8_t *_data,
+                          uint64_t *_res, BaseMMU::Mode _mode)
+        : outstanding(_sreqs.size()),
+          faults(_sreqs.size(), NoFault),
+          delay(false),
+          isSplit(true),
+          mainReq(_req),
+          sreqLow(_sreqs.empty() ? nullptr : _sreqs.front()),
+          sreqHigh(_sreqs.size() > 1 ? _sreqs[1] : nullptr),
+          sreqs(std::move(_sreqs)),
+          fragOffsets(std::move(_fragOffsets)),
+          data(_data),
+          res(_res),
+          mode(_mode)
+    {
+        assert(!sreqs.empty() && sreqs.size() == fragOffsets.size());
         assert(mode == BaseMMU::Read || mode == BaseMMU::Write);
     }
 
     /**
      * Finish part of a translation.  If there is only one request then this
-     * translation is completed.  If the request has been split in two then
-     * the outstanding count determines whether the translation is complete.
-     * In this case, flags from the split request are copied to the main
+     * translation is completed.  If the request has been split then the
+     * outstanding count determines whether the translation is complete.
+     * In this case, flags from the split requests are copied to the main
      * request to make it easier to access them later on.
      */
     bool
     finish(const Fault &fault, int index)
     {
-        assert(outstanding);
+        assert(outstanding > 0);
         faults[index] = fault;
         outstanding--;
         if (isSplit && outstanding == 0) {
-
             // For ease later, we copy some state to the main request.
             if (faults[0] == NoFault) {
-                mainReq->setPaddr(sreqLow->getPaddr());
+                mainReq->setPaddr(sreqs[0]->getPaddr());
+            } else if (!mainReq->hasPaddr()) {
+                mainReq->setPaddr(0);
             }
-            mainReq->setFlags(sreqLow->getFlags());
-            mainReq->setFlags(sreqHigh->getFlags());
+            for (size_t i = 0; i < sreqs.size(); i++) {
+                if (faults[i] == NoFault) {
+                    mainReq->setFlags(sreqs[i]->getFlags());
+                }
+            }
         }
         return outstanding == 0;
     }
 
     /**
-     * Determine whether this translation produced a fault.  Both parts of the
+     * Determine whether this translation produced a fault.  All parts of the
      * translation must be checked if this is a split translation.
      */
     Fault
     getFault() const
     {
-        if (!isSplit)
-            return faults[0];
-        else if (faults[0] != NoFault)
-            return faults[0];
-        else if (faults[1] != NoFault)
-            return faults[1];
-        else
-            return NoFault;
+        for (const auto &fault : faults) {
+            if (fault != NoFault) {
+                return fault;
+            }
+        }
+        return NoFault;
     }
 
     /** Remove all faults from the translation. */
     void
     setNoFault()
     {
-        faults[0] = faults[1] = NoFault;
+        std::fill(faults.begin(), faults.end(), NoFault);
     }
 
     /**
@@ -165,7 +212,7 @@ class WholeTranslationState
     bool
     isPartialFault() const
     {
-        return isSplit && faults[0] == NoFault && faults[1] != NoFault;
+        return isSplit && faults[0] == NoFault && getFault() != NoFault;
     }
 
     /**
@@ -216,6 +263,7 @@ class WholeTranslationState
         if (isSplit) {
             sreqLow.reset();
             sreqHigh.reset();
+            sreqs.clear();
         }
     }
 };

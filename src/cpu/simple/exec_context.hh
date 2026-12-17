@@ -311,6 +311,16 @@ class SimpleExecContext : public ExecContext
     }
 
     Fault
+    initiateMemReadNonContiguous(const std::vector<Addr> &addrs,
+                                 const std::vector<unsigned int> &sizes,
+                                 Request::Flags flags,
+                                 const std::vector<bool> &byte_enable) override
+    {
+        return cpu->initiateMemReadNonContiguous(addrs, sizes, flags,
+                                                 byte_enable);
+    }
+
+    Fault
     writeMem(uint8_t *data, unsigned int size, Addr addr,
              Request::Flags flags, uint64_t *res,
              const std::vector<bool>& byte_enable)
@@ -319,6 +329,16 @@ class SimpleExecContext : public ExecContext
         assert(byte_enable.size() == size);
         return cpu->writeMem(data, size, addr, flags, res,
             byte_enable);
+    }
+
+    Fault
+    writeMemNonContiguous(uint8_t *data, const std::vector<Addr> &addrs,
+                          const std::vector<unsigned int> &sizes,
+                          Request::Flags flags, uint64_t *res,
+                          const std::vector<bool> &byte_enable) override
+    {
+        return cpu->writeMemNonContiguous(data, addrs, sizes, flags, res,
+                                          byte_enable);
     }
 
     Fault

@@ -41,6 +41,9 @@
 
 #include "cpu/simple/timing.hh"
 
+#include <algorithm>
+#include <numeric>
+
 #include "arch/generic/decoder.hh"
 #include "base/compiler.hh"
 #include "cpu/exetrace.hh"
@@ -344,52 +347,49 @@ TimingSimpleCPU::sendData(const RequestPtr &req, uint8_t *data, uint64_t *res,
 }
 
 void
-TimingSimpleCPU::sendSplitData(const RequestPtr &req1, const RequestPtr &req2,
+TimingSimpleCPU::sendSplitData(const std::vector<RequestPtr> &reqs,
+                               const std::vector<uint32_t> &offsets,
                                const RequestPtr &req, uint8_t *data, bool read)
 {
     SimpleExecContext &t_info = *threadInfo[curThread];
-    PacketPtr pkt1, pkt2;
-    buildSplitPacket(pkt1, pkt2, req1, req2, req, data, read);
-
-    // hardware transactional memory
-    // HTM commands should never use SplitData
-    assert(!req1->isHTMCmd() && !req2->isHTMCmd());
-
-    // If the thread is executing transactionally,
-    // reflect this in the packets.
-    if (t_info.inHtmTransactionalState()) {
-        pkt1->setHtmTransactional(t_info.getHtmTransactionUid());
-        pkt2->setHtmTransactional(t_info.getHtmTransactionUid());
-    }
+    PacketPtr pkt = buildSplitPacket(reqs, offsets, req, data, read);
 
     if (req->getFlags().isSet(Request::NO_ACCESS)) {
         assert(!dcache_pkt);
-        pkt1->makeResponse();
-        completeDataAccess(pkt1);
-    } else if (read) {
-        SplitFragmentSenderState * send_state =
-            dynamic_cast<SplitFragmentSenderState *>(pkt1->senderState);
-        if (handleReadPacket(pkt1)) {
-            send_state->clearFromParent();
-            send_state = dynamic_cast<SplitFragmentSenderState *>(
-                    pkt2->senderState);
-            if (handleReadPacket(pkt2)) {
-                send_state->clearFromParent();
-            }
+        pkt->makeResponse();
+        completeDataAccess(pkt);
+        return;
+    }
+
+    SplitMainSenderState *main_send_state =
+        dynamic_cast<SplitMainSenderState *>(pkt->senderState);
+    assert(main_send_state);
+
+    // hardware transactional memory
+    // HTM commands should never use SplitData
+    for (size_t i = 0; i < reqs.size(); i++) {
+        assert(!reqs[i]->isHTMCmd());
+        if (t_info.inHtmTransactionalState()) {
+            main_send_state->fragments[i]->setHtmTransactional(
+                t_info.getHtmTransactionUid());
         }
-    } else {
-        dcache_pkt = pkt1;
-        SplitFragmentSenderState * send_state =
-            dynamic_cast<SplitFragmentSenderState *>(pkt1->senderState);
-        if (handleWritePacket()) {
-            send_state->clearFromParent();
-            dcache_pkt = pkt2;
-            send_state = dynamic_cast<SplitFragmentSenderState *>(
-                    pkt2->senderState);
-            if (handleWritePacket()) {
-                send_state->clearFromParent();
-            }
+    }
+
+    for (size_t i = 0; i < main_send_state->fragments.size(); i++) {
+        PacketPtr sub_pkt = main_send_state->fragments[i];
+        SplitFragmentSenderState *send_state =
+            dynamic_cast<SplitFragmentSenderState *>(sub_pkt->senderState);
+        bool sent = false;
+        if (read) {
+            sent = handleReadPacket(sub_pkt);
+        } else {
+            dcache_pkt = sub_pkt;
+            sent = handleWritePacket();
         }
+        if (!sent) {
+            break;
+        }
+        send_state->clearFromParent();
     }
 }
 
@@ -418,36 +418,38 @@ TimingSimpleCPU::buildPacket(const RequestPtr &req, bool read)
     return read ? Packet::createRead(req) : Packet::createWrite(req);
 }
 
-void
-TimingSimpleCPU::buildSplitPacket(PacketPtr &pkt1, PacketPtr &pkt2,
-        const RequestPtr &req1, const RequestPtr &req2, const RequestPtr &req,
-        uint8_t *data, bool read)
+PacketPtr
+TimingSimpleCPU::buildSplitPacket(const std::vector<RequestPtr> &reqs,
+                                  const std::vector<uint32_t> &offsets,
+                                  const RequestPtr &req, uint8_t *data,
+                                  bool read)
 {
-    pkt1 = pkt2 = NULL;
-
-    assert(!req1->isLocalAccess() && !req2->isLocalAccess());
+    assert(!reqs.empty() && reqs.size() == offsets.size());
 
     if (req->getFlags().isSet(Request::NO_ACCESS)) {
-        pkt1 = buildPacket(req, read);
-        return;
+        PacketPtr pkt = buildPacket(req, read);
+        pkt->dataDynamic<uint8_t>(data);
+        return pkt;
     }
 
-    pkt1 = buildPacket(req1, read);
-    pkt2 = buildPacket(req2, read);
+    SplitMainSenderState *main_send_state = new SplitMainSenderState;
+    main_send_state->outstanding = reqs.size();
+    main_send_state->fragments.reserve(reqs.size());
 
-    PacketPtr pkt = new Packet(req, pkt1->cmd.responseCommand());
-
+    PacketPtr first_pkt = buildPacket(reqs[0], read);
+    PacketPtr pkt = new Packet(req, first_pkt->cmd.responseCommand());
     pkt->dataDynamic<uint8_t>(data);
-    pkt1->dataStatic<uint8_t>(data);
-    pkt2->dataStatic<uint8_t>(data + req1->getSize());
-
-    SplitMainSenderState * main_send_state = new SplitMainSenderState;
     pkt->senderState = main_send_state;
-    main_send_state->fragments[0] = pkt1;
-    main_send_state->fragments[1] = pkt2;
-    main_send_state->outstanding = 2;
-    pkt1->senderState = new SplitFragmentSenderState(pkt, 0);
-    pkt2->senderState = new SplitFragmentSenderState(pkt, 1);
+
+    for (size_t i = 0; i < reqs.size(); i++) {
+        assert(!reqs[i]->isLocalAccess());
+        PacketPtr sub_pkt = (i == 0) ? first_pkt : buildPacket(reqs[i], read);
+        sub_pkt->dataStatic<uint8_t>(data + offsets[i]);
+        sub_pkt->senderState = new SplitFragmentSenderState(pkt, i);
+        main_send_state->fragments.push_back(sub_pkt);
+    }
+
+    return pkt;
 }
 
 Fault
@@ -510,6 +512,101 @@ TimingSimpleCPU::initiateMemRead(Addr addr, unsigned size,
         DataTranslation<TimingSimpleCPU *> *translation
             = new DataTranslation<TimingSimpleCPU *>(this, state);
         thread->mmu->translateTiming(req, thread->getTC(), translation, mode);
+    }
+
+    return NoFault;
+}
+
+Fault
+TimingSimpleCPU::initiateMemReadNonContiguous(
+    const std::vector<Addr> &addrs, const std::vector<unsigned int> &sizes,
+    Request::Flags flags, const std::vector<bool> &byte_enable)
+{
+    assert(!addrs.empty() && addrs.size() == sizes.size());
+    SimpleExecContext &t_info = *threadInfo[curThread];
+    SimpleThread *thread = t_info.thread;
+
+    const Addr pc = thread->pcState().instAddr();
+    const unsigned block_size = cacheLineSize();
+    const BaseMMU::Mode mode = BaseMMU::Read;
+    const unsigned total_size =
+        std::accumulate(sizes.begin(), sizes.end(), 0u);
+    assert(byte_enable.empty() || byte_enable.size() == total_size);
+    const Addr min_addr = *std::min_element(addrs.begin(), addrs.end());
+
+    if (traceData) {
+        traceData->setMem(min_addr, total_size, flags);
+    }
+
+    RequestPtr main_req =
+        std::make_shared<Request>(min_addr, total_size, flags,
+                                  dataRequestorId(), pc, thread->contextId());
+    main_req->setByteEnable(byte_enable);
+    main_req->taskId(taskId());
+
+    std::vector<RequestPtr> sub_reqs;
+    std::vector<uint32_t> sub_offsets;
+    uint32_t frag_offset = 0;
+    for (size_t i = 0; i < addrs.size(); i++) {
+        for (uint32_t done = 0; done < sizes[i];) {
+            Addr addr = addrs[i] + done;
+            uint32_t chunk_size = std::min<Addr>(
+                addrBlockAlign(addr + block_size, block_size) - addr,
+                sizes[i] - done);
+            uint32_t off = frag_offset + done;
+            auto it_start = byte_enable.begin() + off;
+            auto it_end = it_start + chunk_size;
+            if (byte_enable.empty() || isAnyActiveElement(it_start, it_end)) {
+                auto sub_req = std::make_shared<Request>(
+                    addr, chunk_size, flags, dataRequestorId(), pc,
+                    thread->contextId());
+                if (!byte_enable.empty()) {
+                    sub_req->setByteEnable(
+                        std::vector<bool>(it_start, it_end));
+                }
+                sub_req->taskId(taskId());
+                sub_reqs.push_back(std::move(sub_req));
+                sub_offsets.push_back(off);
+            }
+            done += chunk_size;
+        }
+        frag_offset += sizes[i];
+    }
+
+    if (sub_reqs.empty()) {
+        main_req->setFlags(Request::NO_ACCESS);
+        _status = DcacheWaitResponse;
+        schedule(new EventFunctionWrapper(
+                     [this, main_req, total_size] {
+                         sendData(main_req, new uint8_t[total_size](), nullptr,
+                                  true);
+                     },
+                     name() + ".maskedRead", true),
+                 clockEdge(Cycles(1)));
+        return NoFault;
+    }
+
+    _status = DTBWaitResponse;
+    if (sub_reqs.size() == 1 && sub_offsets[0] == 0 &&
+        sub_reqs[0]->getSize() == total_size) {
+        WholeTranslationState *state = new WholeTranslationState(
+            sub_reqs[0], new uint8_t[total_size], NULL, mode);
+        DataTranslation<TimingSimpleCPU *> *translation =
+            new DataTranslation<TimingSimpleCPU *>(this, state);
+        thread->mmu->translateTiming(sub_reqs[0], thread->getTC(), translation,
+                                     mode);
+        return NoFault;
+    }
+
+    std::vector<RequestPtr> reqs_to_translate = sub_reqs;
+    WholeTranslationState *state = new WholeTranslationState(
+        main_req, std::move(sub_reqs), std::move(sub_offsets),
+        new uint8_t[total_size], NULL, mode);
+    for (size_t i = 0; i < reqs_to_translate.size(); i++) {
+        DataTranslation<TimingSimpleCPU *> *trans =
+            new DataTranslation<TimingSimpleCPU *>(this, state, i);
+        thread->mmu->translateTiming(reqs_to_translate[i], thread->getTC(),
+                                     trans, mode);
     }
 
     return NoFault;
@@ -608,6 +705,111 @@ TimingSimpleCPU::writeMem(uint8_t *data, unsigned size,
         DataTranslation<TimingSimpleCPU *> *translation =
             new DataTranslation<TimingSimpleCPU *>(this, state);
         thread->mmu->translateTiming(req, thread->getTC(), translation, mode);
+    }
+
+    // Translation faults will be returned via finishTranslation()
+    return NoFault;
+}
+
+Fault
+TimingSimpleCPU::writeMemNonContiguous(uint8_t *data,
+                                       const std::vector<Addr> &addrs,
+                                       const std::vector<unsigned int> &sizes,
+                                       Request::Flags flags, uint64_t *res,
+                                       const std::vector<bool> &byte_enable)
+{
+    assert(!addrs.empty() && addrs.size() == sizes.size());
+    SimpleExecContext &t_info = *threadInfo[curThread];
+    SimpleThread *thread = t_info.thread;
+
+    const Addr pc = thread->pcState().instAddr();
+    const unsigned block_size = cacheLineSize();
+    const BaseMMU::Mode mode = BaseMMU::Write;
+    const unsigned total_size =
+        std::accumulate(sizes.begin(), sizes.end(), 0u);
+    assert(byte_enable.empty() || byte_enable.size() == total_size);
+    const Addr min_addr = *std::min_element(addrs.begin(), addrs.end());
+
+    uint8_t *newData = new uint8_t[total_size];
+    if (data == NULL) {
+        assert(flags & Request::STORE_NO_DATA);
+        memset(newData, 0, total_size);
+    } else {
+        memcpy(newData, data, total_size);
+    }
+
+    if (traceData) {
+        traceData->setMem(min_addr, total_size, flags);
+    }
+
+    RequestPtr main_req =
+        std::make_shared<Request>(min_addr, total_size, flags,
+                                  dataRequestorId(), pc, thread->contextId());
+    main_req->setByteEnable(byte_enable);
+    main_req->taskId(taskId());
+
+    std::vector<RequestPtr> sub_reqs;
+    std::vector<uint32_t> sub_offsets;
+    uint32_t frag_offset = 0;
+    for (size_t i = 0; i < addrs.size(); i++) {
+        for (uint32_t done = 0; done < sizes[i];) {
+            Addr addr = addrs[i] + done;
+            uint32_t chunk_size = std::min<Addr>(
+                addrBlockAlign(addr + block_size, block_size) - addr,
+                sizes[i] - done);
+            uint32_t off = frag_offset + done;
+            auto it_start = byte_enable.begin() + off;
+            auto it_end = it_start + chunk_size;
+            if (byte_enable.empty() || isAnyActiveElement(it_start, it_end)) {
+                auto sub_req = std::make_shared<Request>(
+                    addr, chunk_size, flags, dataRequestorId(), pc,
+                    thread->contextId());
+                if (!byte_enable.empty()) {
+                    sub_req->setByteEnable(
+                        std::vector<bool>(it_start, it_end));
+                }
+                sub_req->taskId(taskId());
+                sub_reqs.push_back(std::move(sub_req));
+                sub_offsets.push_back(off);
+            }
+            done += chunk_size;
+        }
+        frag_offset += sizes[i];
+    }
+
+    if (sub_reqs.empty()) {
+        main_req->setFlags(Request::NO_ACCESS);
+        _status = DcacheWaitResponse;
+        schedule(new EventFunctionWrapper(
+                     [this, main_req, newData] {
+                         sendData(main_req, newData, nullptr, false);
+                     },
+                     name() + ".maskedWrite", true),
+                 clockEdge(Cycles(1)));
+        return NoFault;
+    }
+
+    _status = DTBWaitResponse;
+    if (sub_reqs.size() == 1 && sub_offsets[0] == 0 &&
+        sub_reqs[0]->getSize() == total_size) {
+        WholeTranslationState *state =
+            new WholeTranslationState(sub_reqs[0], newData, res, mode);
+        DataTranslation<TimingSimpleCPU *> *translation =
+            new DataTranslation<TimingSimpleCPU *>(this, state);
+        thread->mmu->translateTiming(sub_reqs[0], thread->getTC(), translation,
+                                     mode);
+        return NoFault;
+    }
+
+    std::vector<RequestPtr> reqs_to_translate = sub_reqs;
+    WholeTranslationState *state =
+        new WholeTranslationState(main_req, std::move(sub_reqs),
+                                  std::move(sub_offsets), newData, res, mode);
+    for (size_t i = 0; i < reqs_to_translate.size(); i++) {
+        DataTranslation<TimingSimpleCPU *> *trans =
+            new DataTranslation<TimingSimpleCPU *>(this, state, i);
+        thread->mmu->translateTiming(reqs_to_translate[i], thread->getTC(),
+                                     trans, mode);
     }
 
     // Translation faults will be returned via finishTranslation()
@@ -735,7 +937,7 @@ TimingSimpleCPU::finishTranslation(WholeTranslationState *state)
             sendData(state->mainReq, state->data, state->res,
                      state->mode == BaseMMU::Read);
         } else {
-            sendSplitData(state->sreqLow, state->sreqHigh, state->mainReq,
+            sendSplitData(state->sreqs, state->fragOffsets, state->mainReq,
                           state->data, state->mode == BaseMMU::Read);
         }
     }
@@ -1026,6 +1228,7 @@ TimingSimpleCPU::completeDataAccess(PacketPtr pkt)
     panic_if(pkt->isError(), "Data access (%s) failed: %s",
             pkt->getAddrRange().to_string(), pkt->print());
     assert(_status == DcacheWaitResponse || _status == DTBWaitResponse ||
+           (_status == DcacheRetry && pkt->senderState) ||
            pkt->req->getFlags().isSet(Request::NO_ACCESS));
 
     pkt->req->setAccessLatency();
@@ -1254,21 +1457,23 @@ TimingSimpleCPU::DcachePort::recvReqRetry()
 
         if (sendTimingReq(tmp)) {
             // If we were able to send without retrying, record that fact
-            // and try sending the other fragment.
+            // and try sending the remaining fragments.
             send_state->clearFromParent();
-            int other_index = main_send_state->getPendingFragment();
-            if (other_index > 0) {
-                tmp = main_send_state->fragments[other_index];
+            int next_index = main_send_state->getPendingFragment();
+            while (next_index >= 0) {
+                tmp = main_send_state->fragments[next_index];
                 cpu->dcache_pkt = tmp;
-                if ((big_pkt->isRead() && cpu->handleReadPacket(tmp)) ||
-                        (big_pkt->isWrite() && cpu->handleWritePacket())) {
-                    main_send_state->fragments[other_index] = NULL;
+                bool sent = big_pkt->isRead() ? cpu->handleReadPacket(tmp)
+                                              : cpu->handleWritePacket();
+                if (!sent) {
+                    return;
                 }
-            } else {
-                cpu->_status = DcacheWaitResponse;
-                // memory system takes ownership of packet
-                cpu->dcache_pkt = NULL;
+                main_send_state->fragments[next_index] = NULL;
+                next_index = main_send_state->getPendingFragment();
             }
+            cpu->_status = DcacheWaitResponse;
+            // memory system takes ownership of packet
+            cpu->dcache_pkt = NULL;
         }
     } else if (sendTimingReq(tmp)) {
         cpu->_status = DcacheWaitResponse;
