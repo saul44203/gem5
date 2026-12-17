@@ -438,50 +438,56 @@ VsStrideMicroInst::generateDisassembly(Addr pc,
     return ss.str();
 }
 
-std::string VlIndexMacroInst::generateDisassembly(Addr pc,
-        const loader::SymbolTable *symtab) const
+std::string
+VlIndexMacroInst::generateDisassembly(Addr pc,
+                                      const loader::SymbolTable *symtab) const
 {
     std::stringstream ss;
-    ss << mnemonic << ' ' << registerName(destRegIdx(0)) << ", "
-        << '(' << registerName(srcRegIdx(0)) << "),"
-        << registerName(srcRegIdx(1));
+    ss << mnemonic << ' ' << registerName(vecRegClass[machInst.vd]) << ", "
+       << '(' << registerName(intRegClass[machInst.rs1]) << "), "
+       << registerName(vecRegClass[machInst.vs2]);
     if (!machInst.vm) ss << ", v0.t";
     return ss.str();
 }
 
-std::string VlIndexMicroInst::generateDisassembly(Addr pc,
-        const loader::SymbolTable *symtab) const
+std::string
+VlIndexMicroInst::generateDisassembly(Addr pc,
+                                      const loader::SymbolTable *symtab) const
 {
     std::stringstream ss;
-    ss << mnemonic << ' '
-        << registerName(destRegIdx(0)) << "[" << uint16_t(vdElemIdx) << "], "
-        << '(' << registerName(srcRegIdx(0)) << "), "
-        << registerName(srcRegIdx(1)) << "[" << uint16_t(vs2ElemIdx) << "]";
-    if (microIdx != 0 || machInst.vtype8.vma == 0 || machInst.vtype8.vta == 0)
-        ss << ", " << registerName(srcRegIdx(2));
+    ss << mnemonic << ' ' << registerName(destRegIdx(0)) << ", " << '('
+       << registerName(srcRegIdx(0)) << "), "
+       << registerName(srcRegIdx(vs2SrcIdx));
+    if (numVs2Regs > 1) {
+        ss << ".." << registerName(srcRegIdx(vs2SrcIdx + numVs2Regs - 1));
+    }
     if (!machInst.vm) ss << ", v0.t";
     return ss.str();
 }
 
-std::string VsIndexMacroInst::generateDisassembly(Addr pc,
-        const loader::SymbolTable *symtab) const
+std::string
+VsIndexMacroInst::generateDisassembly(Addr pc,
+                                      const loader::SymbolTable *symtab) const
 {
     std::stringstream ss;
-    ss << mnemonic << ' ' << registerName(srcRegIdx(2)) << ", "
-        << '(' << registerName(srcRegIdx(0)) << "),"
-        << registerName(srcRegIdx(1));
+    ss << mnemonic << ' ' << registerName(vecRegClass[machInst.vs3]) << ", "
+       << '(' << registerName(intRegClass[machInst.rs1]) << "), "
+       << registerName(vecRegClass[machInst.vs2]);
     if (!machInst.vm) ss << ", v0.t";
     return ss.str();
 }
 
-std::string VsIndexMicroInst::generateDisassembly(Addr pc,
-        const loader::SymbolTable *symtab) const
+std::string
+VsIndexMicroInst::generateDisassembly(Addr pc,
+                                      const loader::SymbolTable *symtab) const
 {
     std::stringstream ss;
-    ss << mnemonic << ' '
-        << registerName(srcRegIdx(2)) << "[" << uint16_t(vs3ElemIdx) << "], "
-        << '(' << registerName(srcRegIdx(0)) << "), "
-        << registerName(srcRegIdx(1)) << "[" << uint16_t(vs2ElemIdx) << "]";
+    ss << mnemonic << ' ' << registerName(srcRegIdx(1)) << ", " << '('
+       << registerName(srcRegIdx(0)) << "), "
+       << registerName(srcRegIdx(vs2SrcIdx));
+    if (numVs2Regs > 1) {
+        ss << ".." << registerName(srcRegIdx(vs2SrcIdx + numVs2Regs - 1));
+    }
     if (!machInst.vm) ss << ", v0.t";
     return ss.str();
 }

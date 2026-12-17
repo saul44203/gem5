@@ -608,19 +608,20 @@ class VlIndexMacroInst : public VectorMemMacroInst
 class VlIndexMicroInst : public VectorMemMicroInst
 {
   protected:
-    uint32_t vdRegIdx;
-    uint32_t vdElemIdx;
-    uint32_t vs2RegIdx;
-    uint32_t vs2ElemIdx;
+    uint32_t vs2StartReg;
+    uint8_t numVs2Regs;
+    int vs2SrcIdx = -1;
     VlIndexMicroInst(const char *mnem, ExtMachInst _machInst,
-                    OpClass __opClass, uint32_t _vdRegIdx, uint32_t _vdElemIdx,
-                    uint32_t _vs2RegIdx, uint32_t _vs2ElemIdx, uint32_t _elen,
-                    uint32_t _vlen)
-        : VectorMemMicroInst(mnem, _machInst, __opClass, 1,
-                             0, 0, _elen, _vlen)
-        , vdRegIdx(_vdRegIdx), vdElemIdx(_vdElemIdx)
-        , vs2RegIdx(_vs2RegIdx), vs2ElemIdx(_vs2ElemIdx)
-    {}
+                     OpClass __opClass, uint32_t _microVl, uint32_t _microIdx,
+                     uint32_t _vs2StartReg, uint8_t _numVs2Regs,
+                     uint32_t _elen, uint32_t _vlen)
+        : VectorMemMicroInst(mnem, _machInst, __opClass, _microVl, _microIdx,
+                             0, _elen, _vlen),
+          vs2StartReg(_vs2StartReg),
+          numVs2Regs(_numVs2Regs)
+    {
+        this->flags[IsLoad] = true;
+    }
 
     std::string generateDisassembly(
         Addr pc, const loader::SymbolTable *symtab) const override;
@@ -641,19 +642,20 @@ class VsIndexMacroInst : public VectorMemMacroInst
 class VsIndexMicroInst : public VectorMemMicroInst
 {
   protected:
-    uint32_t vs3RegIdx;
-    uint32_t vs3ElemIdx;
-    uint32_t vs2RegIdx;
-    uint32_t vs2ElemIdx;
+    uint32_t vs2StartReg;
+    uint8_t numVs2Regs;
+    int vs2SrcIdx = -1;
     VsIndexMicroInst(const char *mnem, ExtMachInst _machInst,
-                     OpClass __opClass, uint32_t _vs3RegIdx,
-                     uint32_t _vs3ElemIdx, uint32_t _vs2RegIdx,
-                     uint32_t _vs2ElemIdx, uint32_t _elen, uint32_t _vlen)
-        : VectorMemMicroInst(mnem, _machInst, __opClass, 1, 0, 0, _elen,
-                             _vlen),
-          vs3RegIdx(_vs3RegIdx), vs3ElemIdx(_vs3ElemIdx),
-          vs2RegIdx(_vs2RegIdx), vs2ElemIdx(_vs2ElemIdx)
-    {}
+                     OpClass __opClass, uint32_t _microVl, uint32_t _microIdx,
+                     uint32_t _vs2StartReg, uint8_t _numVs2Regs,
+                     uint32_t _elen, uint32_t _vlen)
+        : VectorMemMicroInst(mnem, _machInst, __opClass, _microVl, _microIdx,
+                             0, _elen, _vlen),
+          vs2StartReg(_vs2StartReg),
+          numVs2Regs(_numVs2Regs)
+    {
+        this->flags[IsStore] = true;
+    }
 
     std::string generateDisassembly(
         Addr pc, const loader::SymbolTable *symtab) const override;

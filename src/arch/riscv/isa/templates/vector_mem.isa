@@ -921,50 +921,45 @@ template<typename ElemType>
 
     const uint32_t vd_eewb = sizeof(ElemType);
     const uint32_t vs2_eewb = width_EEW(_machInst.width) / 8;
-    const uint8_t vs2_split_num = (vd_eewb + vs2_eewb - 1) / vs2_eewb;
-    const uint8_t vd_split_num = (vs2_eewb + vd_eewb - 1) / vd_eewb;
-    uint32_t vlenb = vlen >> 3;
-    const int32_t micro_vlmax = vlenb / std::max(vd_eewb, vs2_eewb);
-    int32_t remaining_vl = this->vl;
-    int32_t micro_vl = std::min(remaining_vl, micro_vlmax);
+    const float index_vemul = (float)vs2_eewb / vd_eewb * vflmul;
+    const uint32_t vlenb = vlen >> 3;
+    const uint32_t vd_vlmax = vlenb / vd_eewb;
+    const uint32_t vs2_vlmax = vlenb / vs2_eewb;
     StaticInstPtr microop;
 
-    if (micro_vl == 0) {
+    if (!_machInst.vill && (index_vemul < 0.125f || index_vemul > 8.0f)) {
+        microop = new VectorNopMicroInst(_machInst,
+            std::make_shared<IllegalInstFault>(
+                "index EMUL is illegal", _machInst));
+        this->microops.push_back(microop);
+    } else if (this->vl == 0) {
         microop = new VectorNopMicroInst(_machInst);
         this->microops.push_back(microop);
-    }
-
-    const uint32_t vs2_vlmax = vlenb / vs2_eewb;
-    const uint8_t num_cpyvs_microops = ceil((float) this->vl/vs2_vlmax);
-    for (uint32_t i = 0; i < num_cpyvs_microops; i++) {
-        microop = new VCpyVsMicroInst(machInst, i, machInst.vs2, elen, vlen);
-        this->microops.push_back(microop);
-    }
-
-    const uint32_t vd_vlmax = vlenb / vd_eewb;
-    const uint8_t num_pinvd_microops = ceil((float) this->vl/vd_vlmax);
-    for (uint32_t i = 0; i < num_pinvd_microops; i++) {
-        uint32_t vdNumElems = (vl >= vd_vlmax*(i+1)) ? vd_vlmax:vl-vd_vlmax*i;
-
-        microop = new VPinVdMicroInst(machInst, i, vdNumElems, elen, vlen);
-        this->microops.push_back(microop);
-    }
-
-    for (uint32_t i = 0; micro_vl > 0; i++) {
-        for (uint32_t j = 0; j < micro_vl; ++j) {
-            uint32_t vdRegIdx = i / vd_split_num;
-            uint32_t vs2RegIdx = i / vs2_split_num;
-            uint32_t vdElemIdx = j + micro_vlmax * (i % vd_split_num);
-            uint32_t vs2ElemIdx = j + micro_vlmax * (i % vs2_split_num);
-            microop = new %(class_name)sMicro<ElemType>(machInst, vdRegIdx,
-                                                        vdElemIdx, vs2RegIdx,
-                                                        vs2ElemIdx, elen,
-                                                        vlen);
-            microop->setFlag(IsLoad);
+    } else {
+        const uint32_t num_microops = (this->vl + vd_vlmax - 1) / vd_vlmax;
+        const uint32_t last_vs2_reg = (this->vl - 1) / vs2_vlmax;
+        if (_machInst.vd + num_microops > 32 ||
+            _machInst.vs2 + last_vs2_reg >= 32) {
+            microop = new VectorNopMicroInst(_machInst,
+                std::make_shared<IllegalInstFault>(
+                    "vd/vs2 is illegal", _machInst));
             this->microops.push_back(microop);
+        } else {
+            for (uint32_t i = 0; i < num_microops; i++) {
+                const uint32_t ei_start = i * vd_vlmax;
+                const uint32_t micro_vl =
+                    std::min<uint32_t>(this->vl - ei_start, vd_vlmax);
+                const uint32_t vs2_start_reg = ei_start / vs2_vlmax;
+                const uint32_t vs2_end_reg =
+                    (ei_start + micro_vl - 1) / vs2_vlmax;
+                const uint8_t num_vs2_regs = vs2_end_reg - vs2_start_reg + 1;
+                microop = new %(class_name)sMicro<ElemType>(
+                    machInst, micro_vl, i, vs2_start_reg, num_vs2_regs, elen,
+                    vlen);
+                microop->setFlag(IsLoad);
+                this->microops.push_back(microop);
+            }
         }
-        remaining_vl -= micro_vlmax;
-        micro_vl = std::min(remaining_vl, micro_vlmax);
     }
 
     this->microops.front()->setFlag(IsFirstMicroop);
@@ -983,14 +978,13 @@ template<typename ElemType>
 class %(class_name)s : public %(base_class)s
 {
 private:
-    // rs1, vs2, vm
-    RegId srcRegIdxArr[3];
+    // rs1 (1), vs2 (up to 8), old_vd (optional), v0 (optional)
+    RegId srcRegIdxArr[11];
     RegId destRegIdxArr[1];
 public:
-    %(class_name)s(ExtMachInst _machInst,
-        uint32_t _vdRegIdx, uint32_t _vdElemIdx,
-        uint32_t _vs2RegIdx, uint32_t _vs2ElemIdx,
-        uint32_t _elen, uint32_t _vlen);
+    %(class_name)s(ExtMachInst _machInst, uint32_t _microVl,
+                   uint32_t _microIdx, uint32_t _vs2StartReg,
+                   uint8_t _numVs2Regs, uint32_t _elen, uint32_t _vlen);
 
     Fault execute(ExecContext *, trace::InstRecord *) const override;
     Fault initiateAcc(ExecContext *, trace::InstRecord *) const override;
@@ -1005,19 +999,30 @@ def template VlIndexMicroConstructor {{
 
 template<typename ElemType>
 %(class_name)s<ElemType>::%(class_name)s(
-    ExtMachInst _machInst,uint32_t _vdRegIdx, uint32_t _vdElemIdx,
-    uint32_t _vs2RegIdx, uint32_t _vs2ElemIdx, uint32_t _elen, uint32_t _vlen)
-  : %(base_class)s("%(mnemonic)s", _machInst, %(op_class)s, _vdRegIdx,
-                   _vdElemIdx, _vs2RegIdx, _vs2ElemIdx, _elen, _vlen)
+    ExtMachInst _machInst, uint32_t _microVl, uint32_t _microIdx,
+    uint32_t _vs2StartReg, uint8_t _numVs2Regs, uint32_t _elen,
+    uint32_t _vlen)
+    : %(base_class)s("%(mnemonic)s", _machInst, %(op_class)s, _microVl,
+                     _microIdx, _vs2StartReg, _numVs2Regs, _elen, _vlen)
 {
     %(set_reg_idx_arr)s;
     _numSrcRegs = 0;
     _numDestRegs = 0;
-    setDestRegIdx(_numDestRegs++, vecRegClass[_machInst.vd + _vdRegIdx]);
+    const uint32_t vd_reg = _machInst.vd + _microIdx;
+    setDestRegIdx(_numDestRegs++, vecRegClass[vd_reg]);
     _numTypedDestRegs[VecRegClass]++;
     setSrcRegIdx(_numSrcRegs++, intRegClass[_machInst.rs1]);
-    setSrcRegIdx(_numSrcRegs++, vecRegClass[VecMemInternalReg0 + _vs2RegIdx]);
+    vs2SrcIdx = _numSrcRegs;
+    for (uint8_t r = 0; r < _numVs2Regs; r++) {
+        setSrcRegIdx(_numSrcRegs++,
+                     vecRegClass[_machInst.vs2 + _vs2StartReg + r]);
+    }
+    if (!_machInst.vtype8.vta || (!_machInst.vm && !_machInst.vtype8.vma)) {
+        oldDstIdx = _numSrcRegs;
+        setSrcRegIdx(_numSrcRegs++, vecRegClass[vd_reg]);
+    }
     if (!_machInst.vm) {
+        vmsrcIdx = _numSrcRegs;
         setSrcRegIdx(_numSrcRegs++, vecRegClass[0]);
     }
     this->flags[IsLoad] = true;
@@ -1032,42 +1037,76 @@ def template VlIndexMicroExecute {{
 template<typename ElemType>
 Fault
 %(class_name)s<ElemType>::execute(ExecContext *xc,
-    trace::InstRecord *traceData)const
+    trace::InstRecord *traceData) const
 {
-    using vu = std::make_unsigned_t<ElemType>;
-    Fault fault = NoFault;
-    Addr EA;
-
-    bool set_dirty = true;
-    bool check_vill = true;
-    fault = updateVPUStatus(xc, machInst, set_dirty, check_vill);
+    Fault fault = updateVPUStatus(xc, machInst, false, true);
     if (fault != NoFault) { return fault; }
 
+    using vu = std::make_unsigned_t<ElemType>;
+    Addr EA;
     %(op_decl)s;
     %(op_rd)s;
     %(set_vlenb)s;
-    %(ea_code)s;
-    constexpr uint8_t elem_size = sizeof(Vd[0]);
+
+    std::vector<RiscvISA::vreg_t> vs2_regs(numVs2Regs);
+    for (uint8_t r = 0; r < numVs2Regs; r++) {
+        xc->getRegOperand(this, vs2SrcIdx + r, &vs2_regs[r]);
+    }
+
     RiscvISA::vreg_t tmp_v0;
-    uint8_t *v0;
+    uint8_t *v0 = nullptr;
     if (!machInst.vm) {
-        xc->getRegOperand(this, _numSrcRegs-1, &tmp_v0);
+        xc->getRegOperand(this, vmsrcIdx, &tmp_v0);
         v0 = tmp_v0.as<uint8_t>();
     }
 
-    uint32_t mem_size = elem_size;
-    const std::vector<bool> byte_enable(mem_size, true);
-    size_t ei = this->vdRegIdx * vlenb / elem_size + this->vdElemIdx;
-    if (machInst.vm || elem_mask(v0, ei)) {
-        fault = xc->readMem(EA, Mem.as<uint8_t>(), mem_size,
-                                memAccessFlags, byte_enable);
-        if (fault != NoFault)
-            return fault;
-        %(memacc_code)s; /* Vd[this->vdElemIdx] = Mem[0]; */
+    RiscvISA::vreg_t old_vd;
+    if (oldDstIdx >= 0) {
+        xc->getRegOperand(this, oldDstIdx, &old_vd);
+    }
+
+    constexpr size_t elem_size = sizeof(ElemType);
+    const size_t vd_vlmax = vlenb / elem_size;
+    const size_t vs2_vlmax = vlenb / (eew / 8);
+    const std::vector<bool> byte_enable(elem_size, true);
+
+    size_t active_count = 0;
+    for (size_t elem_idx = 0; elem_idx < microVl; elem_idx++) {
+        const size_t ei = microIdx * vd_vlmax + elem_idx;
+        if (machInst.vm || elem_mask(v0, ei)) {
+            const size_t vs2_local = (ei / vs2_vlmax) - vs2StartReg;
+            const size_t vs2_elem = ei % vs2_vlmax;
+            %(ea_code)s;
+            fault = xc->readMem(EA,
+                                Mem.as<uint8_t>() + active_count * elem_size,
+                                elem_size, memAccessFlags, byte_enable);
+            if (fault != NoFault) {
+                return fault;
+            }
+            active_count++;
+        }
+    }
+
+    fault = updateVPUStatus(xc, machInst, true, false);
+    if (fault != NoFault) { return fault; }
+
+    if (oldDstIdx >= 0) {
+        tmp_d0 = old_vd;
+    } else {
+        tmp_d0.set(0xff);
+    }
+
+    size_t mem_idx = 0;
+    for (size_t elem_idx = 0; elem_idx < microVl; elem_idx++) {
+        const size_t ei = microIdx * vd_vlmax + elem_idx;
+        if (machInst.vm || elem_mask(v0, ei)) {
+            %(memacc_code)s;
+            mem_idx++;
+        }
     }
 
     %(op_wb)s;
-    return fault;
+    return NoFault;
 }
 
 }};
@@ -1076,38 +1115,57 @@ def template VlIndexMicroInitiateAcc {{
 
 template<typename ElemType>
 Fault
-%(class_name)s<ElemType>::initiateAcc(ExecContext* xc,
-                            trace::InstRecord* traceData) const
+%(class_name)s<ElemType>::initiateAcc(ExecContext *xc,
+                            trace::InstRecord *traceData) const
 {
-    using vu = std::make_unsigned_t<ElemType>;
-    Fault fault = NoFault;
-    Addr EA;
-
-    bool set_dirty = false;
-    bool check_vill = true;
-    fault = updateVPUStatus(xc, machInst, set_dirty, check_vill);
+    Fault fault = updateVPUStatus(xc, machInst, false, true);
     if (fault != NoFault) { return fault; }
 
+    Addr EA;
     %(op_src_decl)s;
     %(op_rd)s;
     %(set_vlenb)s;
-    constexpr uint8_t elem_size = sizeof(Vd[0]);
-    %(ea_code)s; // ea_code depends on elem_size
+
+    std::vector<RiscvISA::vreg_t> vs2_regs(numVs2Regs);
+    for (uint8_t r = 0; r < numVs2Regs; r++) {
+        xc->getRegOperand(this, vs2SrcIdx + r, &vs2_regs[r]);
+    }
 
     RiscvISA::vreg_t tmp_v0;
-    uint8_t *v0;
+    uint8_t *v0 = nullptr;
     if (!machInst.vm) {
-        xc->getRegOperand(this, _numSrcRegs-1, &tmp_v0);
+        xc->getRegOperand(this, vmsrcIdx, &tmp_v0);
         v0 = tmp_v0.as<uint8_t>();
     }
 
-    uint32_t mem_size = elem_size;
+    constexpr size_t elem_size = sizeof(ElemType);
+    const size_t vd_vlmax = vlenb / elem_size;
+    const size_t vs2_vlmax = vlenb / (eew / 8);
 
-    size_t ei = this->vdRegIdx * vlenb / elem_size + this->vdElemIdx;
-    bool need_load = machInst.vm || elem_mask(v0, ei);
-    const std::vector<bool> byte_enable(mem_size, need_load);
-    fault = initiateMemRead(xc, EA, mem_size, memAccessFlags, byte_enable);
-    return fault;
+    std::vector<Addr> addrs;
+    std::vector<unsigned int> sizes;
+    addrs.reserve(microVl);
+    sizes.reserve(microVl);
+
+    for (size_t elem_idx = 0; elem_idx < microVl; elem_idx++) {
+        const size_t ei = microIdx * vd_vlmax + elem_idx;
+        if (machInst.vm || elem_mask(v0, ei)) {
+            const size_t vs2_local = (ei / vs2_vlmax) - vs2StartReg;
+            const size_t vs2_elem = ei % vs2_vlmax;
+            %(ea_code)s;
+            addrs.push_back(EA);
+            sizes.push_back(elem_size);
+        }
+    }
+
+    if (addrs.empty()) {
+        const std::vector<bool> byte_enable(elem_size, false);
+        return initiateMemRead(xc, 0, elem_size, memAccessFlags, byte_enable);
+    }
+
+    const std::vector<bool> byte_enable(addrs.size() * elem_size, true);
+    return xc->initiateMemReadNonContiguous(addrs, sizes, memAccessFlags,
+                                            byte_enable);
 }
 
 }};
@@ -1119,9 +1177,7 @@ Fault
 %(class_name)s<ElemType>::completeAcc(PacketPtr pkt, ExecContext *xc,
                             trace::InstRecord *traceData) const
 {
-    bool set_dirty = true;
-    bool check_vill = false;
-    Fault update_fault = updateVPUStatus(xc, machInst, set_dirty, check_vill);
+    Fault update_fault = updateVPUStatus(xc, machInst, true, false);
     if (update_fault != NoFault) { return update_fault; }
 
     using vu = std::make_unsigned_t<ElemType>;
@@ -1129,19 +1185,34 @@ Fault
     %(op_rd)s;
     %(set_vlenb)s;
 
-    constexpr uint8_t elem_size = sizeof(Vd[0]);
-
     RiscvISA::vreg_t tmp_v0;
-    uint8_t *v0;
+    uint8_t *v0 = nullptr;
     if (!machInst.vm) {
-        xc->getRegOperand(this, _numSrcRegs-1, &tmp_v0);
+        xc->getRegOperand(this, vmsrcIdx, &tmp_v0);
         v0 = tmp_v0.as<uint8_t>();
     }
 
-    size_t ei = this->vdRegIdx * vlenb / elem_size + this->vdElemIdx;
-    if (machInst.vm || elem_mask(v0, ei)) {
+    if (oldDstIdx >= 0) {
+        RiscvISA::vreg_t old_vd;
+        xc->getRegOperand(this, oldDstIdx, &old_vd);
+        tmp_d0 = old_vd;
+    } else {
+        tmp_d0.set(0xff);
+    }
+
+    if (xc->readMemAccPredicate()) {
         memcpy(Mem.as<uint8_t>(), pkt->getPtr<uint8_t>(), pkt->getSize());
-        %(memacc_code)s; /* Vd[this->microIdx] = Mem[0]; */
+
+        constexpr size_t elem_size = sizeof(ElemType);
+        const size_t vd_vlmax = vlenb / elem_size;
+        size_t mem_idx = 0;
+        for (size_t elem_idx = 0; elem_idx < microVl; elem_idx++) {
+            const size_t ei = microIdx * vd_vlmax + elem_idx;
+            if (machInst.vm || elem_mask(v0, ei)) {
+                %(memacc_code)s;
+                mem_idx++;
+            }
+        }
     }
 
     %(op_wb)s;
@@ -1164,33 +1235,45 @@ template<typename ElemType>
 
     const uint32_t vs3_eewb = sizeof(ElemType);
     const uint32_t vs2_eewb = width_EEW(_machInst.width) / 8;
-    const uint8_t vs2_split_num = (vs3_eewb + vs2_eewb - 1) / vs2_eewb;
-    const uint8_t vs3_split_num = (vs2_eewb + vs3_eewb - 1) / vs3_eewb;
-    uint32_t vlenb = vlen >> 3;
-    const int32_t micro_vlmax = vlenb / std::max(vs3_eewb, vs2_eewb);
-    int32_t remaining_vl = this->vl;
-    int32_t micro_vl = std::min(remaining_vl, micro_vlmax);
+    const float index_vemul = (float)vs2_eewb / vs3_eewb * vflmul;
+    const uint32_t vlenb = vlen >> 3;
+    const uint32_t vs3_vlmax = vlenb / vs3_eewb;
+    const uint32_t vs2_vlmax = vlenb / vs2_eewb;
     StaticInstPtr microop;
 
-    if (micro_vl == 0) {
+    if (!_machInst.vill && (index_vemul < 0.125f || index_vemul > 8.0f)) {
+        microop = new VectorNopMicroInst(_machInst,
+            std::make_shared<IllegalInstFault>(
+                "index EMUL is illegal", _machInst));
+        this->microops.push_back(microop);
+    } else if (this->vl == 0) {
         microop = new VectorNopMicroInst(_machInst);
         this->microops.push_back(microop);
-    }
-    for (uint32_t i = 0; micro_vl > 0; i++) {
-        for (uint32_t j = 0; j < micro_vl; ++j) {
-            uint32_t vs3RegIdx = i / vs3_split_num;
-            uint32_t vs2RegIdx = i / vs2_split_num;
-            uint32_t vs3ElemIdx = j + micro_vlmax * (i % vs3_split_num);
-            uint32_t vs2ElemIdx = j + micro_vlmax * (i % vs2_split_num);
-            microop = new %(class_name)sMicro<ElemType>(machInst, vs3RegIdx,
-                                                        vs3ElemIdx, vs2RegIdx,
-                                                        vs2ElemIdx, elen,
-                                                        vlen);
-            microop->setFlag(IsStore);
+    } else {
+        const uint32_t num_microops = (this->vl + vs3_vlmax - 1) / vs3_vlmax;
+        const uint32_t last_vs2_reg = (this->vl - 1) / vs2_vlmax;
+        if (_machInst.vs3 + num_microops > 32 ||
+            _machInst.vs2 + last_vs2_reg >= 32) {
+            microop = new VectorNopMicroInst(_machInst,
+                std::make_shared<IllegalInstFault>(
+                    "vs3/vs2 is illegal", _machInst));
             this->microops.push_back(microop);
+        } else {
+            for (uint32_t i = 0; i < num_microops; i++) {
+                const uint32_t ei_start = i * vs3_vlmax;
+                const uint32_t micro_vl =
+                    std::min<uint32_t>(this->vl - ei_start, vs3_vlmax);
+                const uint32_t vs2_start_reg = ei_start / vs2_vlmax;
+                const uint32_t vs2_end_reg =
+                    (ei_start + micro_vl - 1) / vs2_vlmax;
+                const uint8_t num_vs2_regs = vs2_end_reg - vs2_start_reg + 1;
+                microop = new %(class_name)sMicro<ElemType>(
+                    machInst, micro_vl, i, vs2_start_reg, num_vs2_regs, elen,
+                    vlen);
+                microop->setFlag(IsStore);
+                this->microops.push_back(microop);
+            }
         }
-        remaining_vl -= micro_vlmax;
-        micro_vl = std::min(remaining_vl, micro_vlmax);
     }
 
     this->microops.front()->setFlag(IsFirstMicroop);
@@ -1209,13 +1292,13 @@ template<typename ElemType>
 class %(class_name)s : public %(base_class)s
 {
 private:
-    // rs1, vs2, vs3, vm
-    RegId srcRegIdxArr[4];
+    // rs1 (1), vs3 (1), vs2 (up to 8), v0 (optional)
+    RegId srcRegIdxArr[11];
     RegId destRegIdxArr[0];
 public:
-    %(class_name)s(ExtMachInst _machInst, uint32_t _vs3RegIdx,
-                   uint32_t _vs3ElemIdx, uint32_t _vs2RegIdx,
-                   uint32_t _vs2ElemIdx, uint32_t _elen, uint32_t _vlen);
+    %(class_name)s(ExtMachInst _machInst, uint32_t _microVl,
+                   uint32_t _microIdx, uint32_t _vs2StartReg,
+                   uint8_t _numVs2Regs, uint32_t _elen, uint32_t _vlen);
 
     Fault execute(ExecContext *, trace::InstRecord *) const override;
     Fault initiateAcc(ExecContext *, trace::InstRecord *) const override;
@@ -1230,22 +1313,26 @@ def template VsIndexMicroConstructor {{
 
 template<typename ElemType>
 %(class_name)s<ElemType>::%(class_name)s(ExtMachInst _machInst,
-                                         uint32_t _vs3RegIdx,
-                                         uint32_t _vs3ElemIdx,
-                                         uint32_t _vs2RegIdx,
-                                         uint32_t _vs2ElemIdx,
+                                         uint32_t _microVl,
+                                         uint32_t _microIdx,
+                                         uint32_t _vs2StartReg,
+                                         uint8_t _numVs2Regs,
                                          uint32_t _elen, uint32_t _vlen)
-  : %(base_class)s("%(mnemonic)s", _machInst, %(op_class)s, _vs3RegIdx,
-                   _vs3ElemIdx, _vs2RegIdx, _vs2ElemIdx, _elen, _vlen)
+    : %(base_class)s("%(mnemonic)s", _machInst, %(op_class)s, _microVl,
+                     _microIdx, _vs2StartReg, _numVs2Regs, _elen, _vlen)
 {
     %(set_reg_idx_arr)s;
     _numSrcRegs = 0;
     _numDestRegs = 0;
     setSrcRegIdx(_numSrcRegs++, intRegClass[_machInst.rs1]);
-    setSrcRegIdx(_numSrcRegs++, vecRegClass[_machInst.vs2 + _vs2RegIdx]);
-    // We treat agnostic as undistrubed
-    setSrcRegIdx(_numSrcRegs++, vecRegClass[_machInst.vs3 + _vs3RegIdx]);
+    setSrcRegIdx(_numSrcRegs++, vecRegClass[_machInst.vs3 + _microIdx]);
+    vs2SrcIdx = _numSrcRegs;
+    for (uint8_t r = 0; r < _numVs2Regs; r++) {
+        setSrcRegIdx(_numSrcRegs++,
+                     vecRegClass[_machInst.vs2 + _vs2StartReg + r]);
+    }
     if (!_machInst.vm) {
+        vmsrcIdx = _numSrcRegs;
         setSrcRegIdx(_numSrcRegs++, vecRegClass[0]);
     }
     this->flags[IsStore] = true;
@@ -1260,39 +1347,51 @@ def template VsIndexMicroExecute {{
 template<typename ElemType>
 Fault
 %(class_name)s<ElemType>::execute(ExecContext *xc,
-    trace::InstRecord *traceData)const
+    trace::InstRecord *traceData) const
 {
-    using vu = std::make_unsigned_t<ElemType>;
-    Fault fault = NoFault;
-    Addr EA;
-
-    bool set_dirty = false;
-    bool check_vill = true;
-    fault = updateVPUStatus(xc, machInst, set_dirty, check_vill);
+    Fault fault = updateVPUStatus(xc, machInst, false, true);
     if (fault != NoFault) { return fault; }
 
+    using vu = std::make_unsigned_t<ElemType>;
+    Addr EA;
     %(op_decl)s;
     %(op_rd)s;
     %(set_vlenb)s;
-    %(ea_code)s;
-    constexpr uint8_t elem_size = sizeof(Vs3[0]);
+
+    std::vector<RiscvISA::vreg_t> vs2_regs(numVs2Regs);
+    for (uint8_t r = 0; r < numVs2Regs; r++) {
+        xc->getRegOperand(this, vs2SrcIdx + r, &vs2_regs[r]);
+    }
+
     RiscvISA::vreg_t tmp_v0;
-    uint8_t *v0;
+    uint8_t *v0 = nullptr;
     if (!machInst.vm) {
-        xc->getRegOperand(this, _numSrcRegs-1, &tmp_v0);
+        xc->getRegOperand(this, vmsrcIdx, &tmp_v0);
         v0 = tmp_v0.as<uint8_t>();
     }
 
-    uint32_t mem_size = elem_size;
-    const std::vector<bool> byte_enable(mem_size, true);
+    constexpr size_t elem_size = sizeof(ElemType);
+    const size_t vs3_vlmax = vlenb / elem_size;
+    const size_t vs2_vlmax = vlenb / (eew / 8);
+    const std::vector<bool> byte_enable(elem_size, true);
 
-    size_t ei = this->vs3RegIdx * vlenb / elem_size + this->vs3ElemIdx;
-    if (machInst.vm || elem_mask(v0, ei)) {
-        %(memacc_code)s; /* Mem[0] = Vs3[this->vs3ElemIdx] */
-        fault = xc->writeMem(Mem.as<uint8_t>(), mem_size, EA,
-                             memAccessFlags, nullptr, byte_enable);
+    for (size_t elem_idx = 0; elem_idx < microVl; elem_idx++) {
+        const size_t ei = microIdx * vs3_vlmax + elem_idx;
+        if (machInst.vm || elem_mask(v0, ei)) {
+            const size_t vs2_local = (ei / vs2_vlmax) - vs2StartReg;
+            const size_t vs2_elem = ei % vs2_vlmax;
+            %(ea_code)s;
+            size_t mem_idx = 0;
+            %(memacc_code)s;
+            fault = xc->writeMem(Mem.as<uint8_t>(), elem_size, EA,
+                                 memAccessFlags, nullptr, byte_enable);
+            if (fault != NoFault) {
+                return fault;
+            }
+        }
     }
-    return fault;
+
+    return NoFault;
 }
 
 }};
@@ -1301,40 +1400,62 @@ def template VsIndexMicroInitiateAcc {{
 
 template<typename ElemType>
 Fault
-%(class_name)s<ElemType>::initiateAcc(ExecContext* xc,
-                            trace::InstRecord* traceData) const
+%(class_name)s<ElemType>::initiateAcc(ExecContext *xc,
+                            trace::InstRecord *traceData) const
 {
-    using vu = std::make_unsigned_t<ElemType>;
-    Fault fault = NoFault;
-    Addr EA;
-
-    bool set_dirty = false;
-    bool check_vill = true;
-    fault = updateVPUStatus(xc, machInst, set_dirty, check_vill);
+    Fault fault = updateVPUStatus(xc, machInst, false, true);
     if (fault != NoFault) { return fault; }
 
+    using vu = std::make_unsigned_t<ElemType>;
+    Addr EA;
     %(op_decl)s;
     %(op_rd)s;
     %(set_vlenb)s;
-    %(ea_code)s;
-    constexpr uint8_t elem_size = sizeof(Vs3[0]);
+
+    std::vector<RiscvISA::vreg_t> vs2_regs(numVs2Regs);
+    for (uint8_t r = 0; r < numVs2Regs; r++) {
+        xc->getRegOperand(this, vs2SrcIdx + r, &vs2_regs[r]);
+    }
+
     RiscvISA::vreg_t tmp_v0;
-    uint8_t *v0;
+    uint8_t *v0 = nullptr;
     if (!machInst.vm) {
-        xc->getRegOperand(this, _numSrcRegs-1, &tmp_v0);
+        xc->getRegOperand(this, vmsrcIdx, &tmp_v0);
         v0 = tmp_v0.as<uint8_t>();
     }
 
-    constexpr uint8_t mem_size = elem_size;
-    const std::vector<bool> byte_enable(mem_size, true);
+    constexpr size_t elem_size = sizeof(ElemType);
+    const size_t vs3_vlmax = vlenb / elem_size;
+    const size_t vs2_vlmax = vlenb / (eew / 8);
 
-    size_t ei = this->vs3RegIdx * vlenb / elem_size + this->vs3ElemIdx;
-    if (machInst.vm || elem_mask(v0, ei)) {
-        %(memacc_code)s; /* Mem[0] = Vs3[this->vs3ElemIdx] */
-        fault = xc->writeMem(Mem.as<uint8_t>(), mem_size, EA,
-                             memAccessFlags, nullptr, byte_enable);
+    std::vector<Addr> addrs;
+    std::vector<unsigned int> sizes;
+    addrs.reserve(microVl);
+    sizes.reserve(microVl);
+
+    size_t mem_idx = 0;
+    for (size_t elem_idx = 0; elem_idx < microVl; elem_idx++) {
+        const size_t ei = microIdx * vs3_vlmax + elem_idx;
+        if (machInst.vm || elem_mask(v0, ei)) {
+            const size_t vs2_local = (ei / vs2_vlmax) - vs2StartReg;
+            const size_t vs2_elem = ei % vs2_vlmax;
+            %(ea_code)s;
+            %(memacc_code)s;
+            addrs.push_back(EA);
+            sizes.push_back(elem_size);
+            mem_idx++;
+        }
     }
-    return fault;
+
+    if (addrs.empty()) {
+        const std::vector<bool> byte_enable(elem_size, false);
+        return xc->writeMem(Mem.as<uint8_t>(), elem_size, 0, memAccessFlags,
+                            nullptr, byte_enable);
+    }
+
+    const std::vector<bool> byte_enable(addrs.size() * elem_size, true);
+    return xc->writeMemNonContiguous(Mem.as<uint8_t>(), addrs, sizes,
+                                     memAccessFlags, nullptr, byte_enable);
 }
 
 }};
@@ -1343,8 +1464,8 @@ def template VsIndexMicroCompleteAcc {{
 
 template<typename ElemType>
 Fault
-%(class_name)s<ElemType>::completeAcc(PacketPtr pkt, ExecContext* xc,
-                            trace::InstRecord* traceData) const
+%(class_name)s<ElemType>::completeAcc(PacketPtr pkt, ExecContext *xc,
+                            trace::InstRecord *traceData) const
 {
     return NoFault;
 }
