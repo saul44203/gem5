@@ -255,6 +255,20 @@ class LSQ : public Named
         /** Is this a request a barrier? */
         virtual bool isBarrier();
 
+        /** Is this request a non-contiguous multi-fragment access? */
+        virtual bool
+        isNonContiguous() const
+        {
+            return false;
+        }
+
+        /** Return translated sub-requests if this request is split. */
+        virtual const std::vector<RequestPtr> *
+        subRequests() const
+        {
+            return nullptr;
+        }
+
         /** This request, once processed by the requests/transfers
          *  queues, will need to go to the store buffer */
         bool needsToBeSentToStoreBuffer();
@@ -432,11 +446,17 @@ class LSQ : public Named
       public:
         /** Make all the Requests for this transfer's fragments so that those
          *  requests can be sent for address translation */
-        void makeFragmentRequests();
+        virtual void makeFragmentRequests();
 
         /** Make the packets to go with the requests so they can be sent to
          *  the memory system */
-        void makeFragmentPackets();
+        virtual void makeFragmentPackets();
+
+        const std::vector<RequestPtr> *
+        subRequests() const override
+        {
+            return &fragmentRequests;
+        }
 
         /** Start a loop of do { sendNextFragmentToTranslation ;
          *  translateTiming ; finish } while (numTranslatedFragments !=
@@ -463,6 +483,33 @@ class LSQ : public Named
 
         /** Part of the address translation loop, see startAddTranslation */
         void sendNextFragmentToTranslation();
+    };
+
+    /** NonContiguousDataRequest handles accesses made of arbitrary address
+     *  fragments with packed payload data. */
+    class NonContiguousDataRequest : public SplitDataRequest
+    {
+      protected:
+        const std::vector<Addr> _fragAddrs;
+        const std::vector<unsigned int> _fragSizes;
+        std::vector<uint32_t> _fragOffsets;
+        std::vector<uint32_t> _subReqOffsets;
+
+      public:
+        NonContiguousDataRequest(LSQ &port_, MinorDynInstPtr inst_,
+                                 bool isLoad_, const std::vector<Addr> &addrs,
+                                 const std::vector<unsigned int> &sizes,
+                                 PacketDataPtr data_ = NULL,
+                                 uint64_t *res_ = NULL);
+
+        bool
+        isNonContiguous() const override
+        {
+            return true;
+        }
+        void makeFragmentRequests() override;
+        void makeFragmentPackets() override;
+        void retireResponse(PacketPtr packet_) override;
     };
 
     /** Store buffer.  This contains stores which have been committed
@@ -717,6 +764,13 @@ class LSQ : public Named
                       uint64_t *res, AtomicOpFunctorPtr amo_op,
                       const std::vector<bool>& byte_enable =
                           std::vector<bool>());
+
+    /** Push a non-contiguous multi-fragment request into the LSQ */
+    Fault pushRequest(MinorDynInstPtr inst, bool isLoad, uint8_t *data,
+                      const std::vector<Addr> &addrs,
+                      const std::vector<unsigned int> &sizes,
+                      Request::Flags flags, uint64_t *res,
+                      const std::vector<bool> &byte_enable);
 
     /** Push a predicate failed-representing request into the queues just
      *  to maintain commit order */

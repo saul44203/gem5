@@ -115,6 +115,17 @@ class ExecContext : public gem5::ExecContext
     }
 
     Fault
+    initiateMemReadNonContiguous(const std::vector<Addr> &addrs,
+                                 const std::vector<unsigned int> &sizes,
+                                 Request::Flags flags,
+                                 const std::vector<bool> &byte_enable) override
+    {
+        return execute.getLSQ().pushRequest(inst, true /* load */, nullptr,
+                                            addrs, sizes, flags, nullptr,
+                                            byte_enable);
+    }
+
+    Fault
     initiateMemMgmtCmd(Request::Flags flags) override
     {
         panic("ExecContext::initiateMemMgmtCmd() not implemented "
@@ -131,6 +142,17 @@ class ExecContext : public gem5::ExecContext
         assert(byte_enable.size() == size);
         return execute.getLSQ().pushRequest(inst, false /* store */, data,
             size, addr, flags, res, nullptr, byte_enable);
+    }
+
+    Fault
+    writeMemNonContiguous(uint8_t *data, const std::vector<Addr> &addrs,
+                          const std::vector<unsigned int> &sizes,
+                          Request::Flags flags, uint64_t *res,
+                          const std::vector<bool> &byte_enable) override
+    {
+        return execute.getLSQ().pushRequest(inst, false /* store */, data,
+                                            addrs, sizes, flags, res,
+                                            byte_enable);
     }
 
     Fault
