@@ -37,7 +37,9 @@
 
 #include "cpu/minor/lsq.hh"
 
+#include <algorithm>
 #include <iomanip>
+#include <numeric>
 #include <sstream>
 
 #include "base/compiler.hh"
@@ -142,6 +144,41 @@ LSQ::LSQRequest::containsAddrRangeOf(
 LSQ::AddrRangeCoverage
 LSQ::LSQRequest::containsAddrRangeOf(LSQRequestPtr other_request)
 {
+    if (isNonContiguous() || other_request->isNonContiguous()) {
+        auto overlaps = [](const RequestPtr &a, const RequestPtr &b) {
+            if (!a->hasPaddr() || !b->hasPaddr()) {
+                return false;
+            }
+            return containsAddrRangeOf(a->getPaddr(), a->getSize(),
+                                       b->getPaddr(),
+                                       b->getSize()) != NoAddrRangeCoverage;
+        };
+        const auto *my_subs = subRequests();
+        const auto *other_subs = other_request->subRequests();
+        if (my_subs && other_subs) {
+            for (const auto &a : *my_subs) {
+                for (const auto &b : *other_subs) {
+                    if (overlaps(a, b)) {
+                        return PartialAddrRangeCoverage;
+                    }
+                }
+            }
+        } else if (my_subs) {
+            for (const auto &a : *my_subs) {
+                if (overlaps(a, other_request->request)) {
+                    return PartialAddrRangeCoverage;
+                }
+            }
+        } else if (other_subs) {
+            for (const auto &b : *other_subs) {
+                if (overlaps(request, b)) {
+                    return PartialAddrRangeCoverage;
+                }
+            }
+        }
+        return NoAddrRangeCoverage;
+    }
+
     AddrRangeCoverage ret = containsAddrRangeOf(
         request->getPaddr(), request->getSize(),
         other_request->request->getPaddr(), other_request->request->getSize());
@@ -714,6 +751,146 @@ LSQ::SplitDataRequest::sendNextFragmentToTranslation()
     thread->getMMUPtr()->translateTiming(
         fragmentRequests[fragment_index], thread, this, (isLoad ?
         BaseMMU::Read : BaseMMU::Write));
+}
+
+LSQ::NonContiguousDataRequest::NonContiguousDataRequest(
+    LSQ &port_, MinorDynInstPtr inst_, bool isLoad_,
+    const std::vector<Addr> &addrs, const std::vector<unsigned int> &sizes,
+    PacketDataPtr data_, uint64_t *res_)
+    : SplitDataRequest(port_, inst_, isLoad_, data_, res_),
+      _fragAddrs(addrs),
+      _fragSizes(sizes)
+{
+    assert(!_fragAddrs.empty() && _fragAddrs.size() == _fragSizes.size());
+    uint32_t offset = 0;
+    _fragOffsets.reserve(_fragAddrs.size());
+    for (size_t i = 0; i < _fragAddrs.size(); i++) {
+        assert(_fragSizes[i] > 0);
+        _fragOffsets.push_back(offset);
+        offset += _fragSizes[i];
+    }
+}
+
+void
+LSQ::NonContiguousDataRequest::makeFragmentRequests()
+{
+    const unsigned int line_width = port.lineWidth;
+    const auto &byte_enable = request->getByteEnable();
+
+    fragmentRequests.clear();
+    _subReqOffsets.clear();
+
+    for (size_t i = 0; i < _fragAddrs.size(); i++) {
+        for (uint32_t done = 0; done < _fragSizes[i];) {
+            Addr addr = _fragAddrs[i] + done;
+            uint32_t chunk_size = std::min<Addr>(
+                addrBlockAlign(addr + line_width, line_width) - addr,
+                _fragSizes[i] - done);
+            uint32_t off = _fragOffsets[i] + done;
+            auto it_start = byte_enable.begin() + off;
+            auto it_end = it_start + chunk_size;
+            if (byte_enable.empty() || isAnyActiveElement(it_start, it_end)) {
+                RequestPtr fragment = std::make_shared<Request>();
+                fragment->setContext(request->contextId());
+                fragment->setVirt(addr, chunk_size, request->getFlags(),
+                                  request->requestorId(), request->getPC());
+                if (!byte_enable.empty()) {
+                    fragment->setByteEnable(
+                        std::vector<bool>(it_start, it_end));
+                }
+                fragmentRequests.push_back(std::move(fragment));
+                _subReqOffsets.push_back(off);
+            }
+            done += chunk_size;
+        }
+    }
+
+    numFragments = fragmentRequests.size();
+}
+
+void
+LSQ::NonContiguousDataRequest::makeFragmentPackets()
+{
+    assert(numTranslatedFragments > 0);
+
+    DPRINTFS(MinorMem, (&port), "Making non-contiguous packets for inst: %s\n",
+             *inst);
+
+    for (unsigned int fragment_index = 0;
+         fragment_index < numTranslatedFragments; fragment_index++) {
+        RequestPtr fragment = fragmentRequests[fragment_index];
+        unsigned int fragment_size = fragment->getSize();
+
+        uint8_t *request_data = NULL;
+        if (!isLoad) {
+            request_data = new uint8_t[fragment_size];
+            std::memcpy(request_data, data + _subReqOffsets[fragment_index],
+                        fragment_size);
+        }
+
+        assert(fragment->hasPaddr());
+
+        PacketPtr fragment_packet =
+            makePacketForRequest(fragment, isLoad, this, request_data);
+
+        fragmentPackets.push_back(fragment_packet);
+        request->setFlags(fragment->getFlags());
+    }
+
+    request->setPaddr(fragmentRequests[0]->getPaddr());
+    makePacket();
+}
+
+void
+LSQ::NonContiguousDataRequest::retireResponse(PacketPtr response)
+{
+    assert(inst->translationFault == NoFault);
+    assert(numRetiredFragments < numTranslatedFragments);
+
+    unsigned int frag_idx = 0;
+    while (frag_idx < fragmentPackets.size() &&
+           fragmentPackets[frag_idx] != response) {
+        frag_idx++;
+    }
+    assert(frag_idx < fragmentPackets.size());
+
+    numRetiredFragments++;
+
+    if (skipped) {
+        DPRINTFS(MinorMem, (&port), "Skipping this fragment\n");
+    } else if (response->isError()) {
+        DPRINTFS(MinorMem, (&port), "Fragment has an error, skipping\n");
+        setSkipped();
+        packet->copyError(response);
+    } else if (isLoad) {
+        if (!data) {
+            data = new uint8_t[request->getSize()];
+        }
+        std::memcpy(data + _subReqOffsets[frag_idx],
+                    response->getConstPtr<uint8_t>(),
+                    response->req->getSize());
+    }
+
+    if (skipped && !hasPacketsInMemSystem()) {
+        setState(Complete);
+        if (packet->needsResponse()) {
+            packet->makeResponse();
+        }
+    }
+
+    if (numRetiredFragments == numTranslatedFragments) {
+        setState(Complete);
+    }
+
+    if (!skipped && isComplete()) {
+        if (!data) {
+            data = new uint8_t[request->getSize()];
+        }
+        if (isLoad) {
+            std::memcpy(packet->getPtr<uint8_t>(), data, request->getSize());
+        }
+        packet->makeResponse();
+    }
 }
 
 bool
@@ -1653,6 +1830,68 @@ LSQ::pushRequest(MinorDynInstPtr inst, bool isLoad, uint8_t *data,
         assert(!request->request->isLocalAccess());
         request->request->setLocalAccessor(
             [] (ThreadContext *tc, PacketPtr pkt) { return Cycles(1); });
+    }
+
+    requests.push(request);
+    inst->inLSQ = true;
+    request->startAddrTranslation();
+
+    return inst->translationFault;
+}
+
+Fault
+LSQ::pushRequest(MinorDynInstPtr inst, bool isLoad, uint8_t *data,
+                 const std::vector<Addr> &addrs,
+                 const std::vector<unsigned int> &sizes, Request::Flags flags,
+                 uint64_t *res, const std::vector<bool> &byte_enable)
+{
+    assert(!addrs.empty() && addrs.size() == sizes.size());
+    assert(inst->translationFault == NoFault || inst->inLSQ);
+
+    if (inst->inLSQ) {
+        return inst->translationFault;
+    }
+
+    if (addrs.size() == 1) {
+        return pushRequest(inst, isLoad, data, sizes[0], addrs[0], flags, res,
+                           nullptr, byte_enable);
+    }
+
+    const unsigned int total_size =
+        std::accumulate(sizes.begin(), sizes.end(), 0u);
+    assert(byte_enable.empty() || byte_enable.size() == total_size);
+    const Addr min_addr = *std::min_element(addrs.begin(), addrs.end());
+
+    panic_if(inst->staticInst->isAtomic(),
+             "Atomic non-contiguous memory request not supported\n");
+
+    uint8_t *request_data = NULL;
+    if (!isLoad) {
+        request_data = new uint8_t[total_size];
+        if (flags & Request::STORE_NO_DATA) {
+            std::memset(request_data, 0, total_size);
+        } else {
+            std::memcpy(request_data, data, total_size);
+        }
+    }
+
+    LSQRequestPtr request = new NonContiguousDataRequest(
+        *this, inst, isLoad, addrs, sizes, request_data, res);
+
+    if (inst->traceData) {
+        inst->traceData->setMem(min_addr, total_size, flags);
+    }
+
+    int cid = cpu.threads[inst->id.threadId]->getTC()->contextId();
+    request->request->setContext(cid);
+    request->request->setVirt(min_addr, total_size, flags,
+                              cpu.dataRequestorId(), inst->pc->instAddr());
+    request->request->setByteEnable(byte_enable);
+
+    if (flags.isSet(Request::NO_ACCESS)) {
+        assert(!request->request->isLocalAccess());
+        request->request->setLocalAccessor(
+            [](ThreadContext *tc, PacketPtr pkt) { return Cycles(1); });
     }
 
     requests.push(request);
