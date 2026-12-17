@@ -147,7 +147,30 @@ class BaseO3CPU(BaseCPU):
         "If unspecified, use the cache-line size.",
     )
     lsqOpDescs = VectorParam.LSQOpDesc(
-        [],
+        [
+            LSQOpDesc(
+                opClasses=[
+                    "SimdUnitStrideLoad",
+                    "SimdUnitStrideStore",
+                    "SimdUnitStrideMaskLoad",
+                    "SimdUnitStrideMaskStore",
+                    "SimdStridedLoad",
+                    "SimdStridedStore",
+                    "SimdIndexedLoad",
+                    "SimdIndexedStore",
+                    "SimdWholeRegisterLoad",
+                    "SimdWholeRegisterStore",
+                    "SimdUnitStrideFaultOnlyFirstLoad",
+                    "SimdUnitStrideSegmentedLoad",
+                    "SimdUnitStrideSegmentedStore",
+                    "SimdUnitStrideSegmentedFaultOnlyFirstLoad",
+                    "SimdStrideSegmentedLoad",
+                    "SimdStrideSegmentedStore",
+                ],
+                entries=1,
+                policy=PerCacheLineOccupancy(),
+            )
+        ],
         "LSQ entries occupied per op class; op classes not listed occupy "
         "one entry",
     )
